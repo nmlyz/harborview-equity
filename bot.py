@@ -16,6 +16,11 @@ scored with MPPM at gamma=10; see README):
   enforce the brake and correct drifts larger than 1.5% of equity, so
   spread cost stays small. Pending orders are netted out of every delta,
   so a slow fill never causes a duplicate order.
+* One cycle sends at most 40% of equity in total order notional (buys and
+  sells counted by absolute value); anything beyond that waits for the
+  next cycle, so a large rebalance is paced instead of sent all at once.
+  A single first order is always allowed, so an oversized delta can never
+  deadlock the sleeve.
 
 The bot trades only inside regular NYSE hours on the configured session
 days. Orders are market orders, time_in_force=day, asset_class=stock,
@@ -56,6 +61,7 @@ UNIVERSE = (
 
 GROSS_CAP = 0.75
 HYSTERESIS = 0.015          # trade only drifts above 1.5% of equity
+CYCLE_NOTIONAL_CAP = 0.40   # max total order notional per cycle, vs equity
 MIN_ORDER_USD = 250.0
 CYCLE_SEC = 600
 # Regular sessions covered by this run: date -> close time (ET).
@@ -170,6 +176,21 @@ def target_weights(spy_closes: list[float], equity: float, peak: float) -> dict[
     return {sym: each for sym in UNIVERSE}
 
 
+def cycle_cap_allows(spent: float, order_notional: float, equity: float) -> bool:
+    """Whether one more order fits this cycle's total-notional cap.
+
+    Buys and sells both count by absolute value. The first order of a
+    cycle (``spent == 0``) is always allowed even if it alone exceeds
+    the cap, so a single large delta still makes progress instead of
+    being deferred forever; the cap then holds back everything after it.
+    """
+    if not math.isfinite(equity) or equity <= 0:
+        return False
+    if spent <= 0:
+        return True
+    return spent + abs(order_notional) <= CYCLE_NOTIONAL_CAP * equity + 1e-9
+
+
 def session_open(now_et: datetime) -> bool:
     close = SESSIONS.get(now_et.strftime("%Y-%m-%d"))
     if close is None:
@@ -249,11 +270,33 @@ def cycle(key: str, commit8: str, state: dict, state_path: str, dry: bool) -> No
         f"positions={len(positions)} pending={len(pending)}"
     )
 
+    cycle_spent = 0.0
     for sym in UNIVERSE:
         held_value = positions.get(sym, {}).get("value", 0.0) + pending.get(sym, 0.0)
         delta = targets[sym] * equity - held_value
         if abs(delta) < max(HYSTERESIS * equity, MIN_ORDER_USD):
             continue
+        sell_qty = 0.0
+        if delta > 0:
+            order_notional = delta
+        else:
+            pos = positions.get(sym)
+            if not pos or pos["qty"] <= 0 or not pos["mark"]:
+                continue
+            sell_qty = min(pos["qty"], abs(delta) / pos["mark"])
+            order_notional = sell_qty * pos["mark"]
+            if order_notional < MIN_ORDER_USD:
+                continue
+        if not cycle_cap_allows(cycle_spent, order_notional, equity):
+            log(
+                f"cycle cap {CYCLE_NOTIONAL_CAP:.0%} of equity reached "
+                f"(attempted ${cycle_spent:.0f}); deferring {sym} and "
+                "remaining orders to next cycle"
+            )
+            break
+        # Count the attempt (dry, sent, or rejected alike) so the cap
+        # paces order flow even when the venue refuses an order.
+        cycle_spent += abs(order_notional)
         state["seq"] += 1
         client_id = f"mf1.{commit8}.{state['seq']}"
         if delta > 0:
@@ -268,12 +311,6 @@ def cycle(key: str, commit8: str, state: dict, state_path: str, dry: bool) -> No
             }
             desc = f"buy ${delta:.0f} {sym}"
         else:
-            pos = positions.get(sym)
-            if not pos or pos["qty"] <= 0 or not pos["mark"]:
-                continue
-            sell_qty = min(pos["qty"], abs(delta) / pos["mark"])
-            if sell_qty * pos["mark"] < MIN_ORDER_USD:
-                continue
             order = {
                 "client_order_id": client_id,
                 "symbol": sym,
@@ -333,7 +370,25 @@ def selftest() -> int:
     scales = [brake_scale(100_000 * (1 - dd), 100_000)
               for dd in (0.0, 0.004, 0.008, 0.012, 0.016, 0.05)]
     assert scales == sorted(scales, reverse=True)
-    print("selftest ok: regime, brake, weights, calendar, determinism, caps")
+    # Per-cycle notional cap: 40% of equity, buys and sells by absolute
+    # value, exact boundary allowed, first order always allowed.
+    assert cycle_cap_allows(0.0, 30_000, 100_000)
+    assert cycle_cap_allows(0.0, 50_000, 100_000)
+    assert cycle_cap_allows(30_000, 10_000, 100_000)
+    assert not cycle_cap_allows(30_000, 10_000.01, 100_000)
+    assert cycle_cap_allows(30_000, -10_000, 100_000)
+    assert not cycle_cap_allows(30_000, -10_001, 100_000)
+    assert not cycle_cap_allows(40_000, 250, 100_000)
+    assert not cycle_cap_allows(0.0, 1_000, 0)
+    spent = 0.0
+    sent = []
+    for amount in (15_000, -15_000, 15_000):
+        if not cycle_cap_allows(spent, amount, 100_000):
+            break
+        spent += abs(amount)
+        sent.append(amount)
+    assert sent == [15_000, -15_000] and spent == 30_000
+    print("selftest ok: regime, brake, weights, calendar, determinism, caps, cycle cap")
     return 0
 
 
