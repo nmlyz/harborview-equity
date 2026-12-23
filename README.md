@@ -31,8 +31,15 @@ signal earned over a five-day horizon.
 
 ```sh
 python3 bot.py --selftest          # deterministic offline checks
-CT_API_KEY=<redacted>
+CT_API_KEY=... RACE_COMMIT8=<first 8 chars of the entered commit> \
+  python3 bot.py                    # live loop until the final close
 ```
+
+Reads retry transient network and 429/5xx failures with backoff; order
+writes are never auto-retried, so a timed-out order cannot be doubled —
+the next cycle reconciles from positions and pending orders. Equity and
+price-series sanity checks keep a single bad print from arming the
+drawdown brake or flipping the regime factor.
 
 Market data comes from public Yahoo Finance daily closes; orders go to the
 predicted.gg HTTP API as market orders (`asset_class: stock`,

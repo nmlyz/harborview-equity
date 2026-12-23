@@ -82,20 +82,42 @@ def log(msg: str) -> None:
 
 
 def http_json(url: str, key: str | None = None, payload: dict | None = None) -> dict:
+    """JSON request with bounded retries for transient failures.
+
+    Reads (GET) retry on network errors and 429/5xx with backoff. Writes
+    (POST, i.e. orders) are never retried automatically: a timed-out order
+    may already have been accepted, and resending it would double the
+    trade. The next cycle reconciles from positions and pending orders
+    instead, which is the safe recovery path.
+    """
     data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="GET" if payload is None else "POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-            **({"Authorization": f"Bearer {key}"} if key else {}),
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+    attempts = 3 if payload is None else 1
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="GET" if payload is None else "POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0",
+                **({"Authorization": f"Bearer {key}"} if key else {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == attempts - 1:
+                raise
+            last_exc = exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == attempts - 1:
+                raise
+            last_exc = exc
+        time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError(f"request failed after retries: {last_exc}")
 
 
 def fetch_closes(symbol: str) -> list[float]:
@@ -107,7 +129,16 @@ def fetch_closes(symbol: str) -> list[float]:
     doc = http_json(url)
     result = doc["chart"]["result"][0]
     closes = result["indicators"]["quote"][0]["close"]
-    return [float(c) for c in closes if c]
+    clean = [float(c) for c in closes if c and float(c) > 0]
+    # A truncated or garbled series must not silently flip the regime
+    # factor: require enough history for the 50-day mean, and reject a
+    # last close that jumps implausibly versus the prior close (bad tick
+    # or a split the feed has not adjusted for).
+    if len(clean) < 50:
+        raise ValueError(f"{symbol}: only {len(clean)} usable closes")
+    if abs(clean[-1] / clean[-2] - 1.0) > 0.25:
+        raise ValueError(f"{symbol}: last close jump looks like bad data")
+    return clean
 
 
 def regime_scale(spy_closes: list[float]) -> float:
@@ -165,7 +196,17 @@ def save_state(path: str, state: dict) -> None:
 def cycle(key: str, commit8: str, state: dict, state_path: str, dry: bool) -> None:
     account = http_json(f"{API}/v1/account", key)
     equity = float(account["equity"])
-    state["peak_equity"] = max(state.get("peak_equity", 0.0), equity)
+    if not math.isfinite(equity) or equity <= 0:
+        raise ValueError(f"implausible equity from account endpoint: {equity}")
+    peak_before = float(state.get("peak_equity", 0.0))
+    # Guard the persisted peak against a single glitched equity print:
+    # a jump of more than 20% in one cycle is treated as bad data for
+    # peak purposes (targets still use the reported equity), so the
+    # drawdown brake cannot be armed by one bad read.
+    if peak_before <= 0 or equity <= peak_before * 1.20:
+        state["peak_equity"] = max(peak_before, equity)
+    else:
+        log(f"equity jump {peak_before:.2f} -> {equity:.2f}; peak held")
 
     positions = {}
     for item in http_json(f"{API}/v1/positions", key).get("items", []):
@@ -281,7 +322,18 @@ def selftest() -> int:
     assert not session_open(datetime(2026, 12, 24, 13, 30, tzinfo=ET))
     assert not session_open(datetime(2026, 12, 25, 10, 0, tzinfo=ET))
     assert session_open(datetime(2026, 12, 30, 15, 0, tzinfo=ET))
-    print("selftest ok: regime, brake, weights, calendar, determinism")
+    # Gross exposure never exceeds the cap under any regime/brake combo,
+    # and weights stay finite and non-negative for degenerate inputs.
+    for closes in ([100.0] * 60, [100.0] * 59 + [130.0], [100.0] * 59 + [70.0], [50.0]):
+        for equity, peak in ((100_000, 100_000), (90_000, 100_000), (100_000, 0)):
+            w = target_weights(closes, equity, peak)
+            assert sum(w.values()) <= GROSS_CAP + 1e-12
+            assert all(math.isfinite(v) and v >= 0 for v in w.values())
+    # Brake is monotone: deeper drawdown never raises exposure.
+    scales = [brake_scale(100_000 * (1 - dd), 100_000)
+              for dd in (0.0, 0.004, 0.008, 0.012, 0.016, 0.05)]
+    assert scales == sorted(scales, reverse=True)
+    print("selftest ok: regime, brake, weights, calendar, determinism, caps")
     return 0
 
 
